@@ -221,6 +221,7 @@ async fn streamable_http_gateway_enforces_bearer_auth_and_serves_mcp_2026_07_28(
         db: ReadonlyDbConfig::default(),
         extra_allowed_hosts: vec![format!("127.0.0.1:{port}")],
         bearer_token: Some("dogfood-customer0-secret-token".to_string()),
+        allow_unauthenticated: false,
     };
     let app = build_http_router(&opts).expect("router");
     let server_handle = tokio::spawn(async move {

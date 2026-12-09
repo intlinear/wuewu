@@ -1,4 +1,9 @@
-use std::{env, future::Future, net::SocketAddr, sync::Arc};
+use std::{
+    env,
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -25,6 +30,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +43,15 @@ pub struct HttpGatewayOptions {
     pub db: ReadonlyDbConfig,
     pub extra_allowed_hosts: Vec<String>,
     pub bearer_token: Option<String>,
+    pub allow_unauthenticated: bool,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl HttpGatewayOptions {
@@ -56,21 +71,47 @@ impl HttpGatewayOptions {
             db,
             extra_allowed_hosts,
             bearer_token,
+            allow_unauthenticated: false,
         }
+    }
+
+    pub fn with_allow_unauthenticated(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated = allow;
+        self
+    }
+
+    pub fn validate_auth_policy(&self) -> Result<(), String> {
+        if self.bearer_token.is_some() {
+            return Ok(());
+        }
+        if !self.allow_unauthenticated {
+            return Err(
+                "Refusing to start HTTP MCP gateway without WUEWU_MCP_API_KEY (pass --allow-unauthenticated only when bound to loopback)".to_string(),
+            );
+        }
+        if !is_loopback_host(&self.host) {
+            return Err(format!(
+                "Refusing --allow-unauthenticated on non-loopback host {:?}; bind to 127.0.0.1, ::1, or localhost",
+                self.host
+            ));
+        }
+        Ok(())
     }
 }
 
 #[derive(Clone)]
 struct AuthGateState {
     expected_bearer: Option<Arc<String>>,
+    allow_unauthenticated: bool,
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+/// Constant-time, length-independent comparison over SHA-256 digests
+/// (matches wuewu/src/lib/auth.ts constantTimeMatch).
+fn constant_time_eq_sha256(a: &[u8], b: &[u8]) -> bool {
+    let digest_a = Sha256::digest(a);
+    let digest_b = Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (x, y) in digest_a.iter().zip(digest_b.iter()) {
         diff |= x ^ y;
     }
     diff == 0
@@ -82,28 +123,49 @@ async fn bearer_auth_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(expected) = &state.expected_bearer {
-        let provided = headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::trim);
-
-        let authorized = match provided {
-            Some(tok) => constant_time_eq(tok.as_bytes(), expected.as_bytes()),
-            None => false,
-        };
-
-        if !authorized {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "ok": false,
-                    "error": "Unauthorized: valid `Authorization: Bearer <token>` header required for /v1/mcp"
-                })),
-            )
-                .into_response();
+    let Some(expected) = &state.expected_bearer else {
+        if state.allow_unauthenticated {
+            return next.run(request).await;
         }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "Unauthorized: bearer gate is not configured"
+            })),
+        )
+            .into_response();
+    };
+
+    // Per RFC 9110 Section 11.1 and wuewu/src/lib/auth.ts, HTTP auth scheme
+    // names are case-insensitive (`Bearer` or `bearer`).
+    let provided = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let prefix = s.get(..7)?;
+            if prefix.eq_ignore_ascii_case("bearer ") {
+                Some(s[7..].trim())
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    let authorized = match provided {
+        Some(tok) => constant_time_eq_sha256(tok.as_bytes(), expected.as_bytes()),
+        None => false,
+    };
+
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "Unauthorized: valid `Authorization: Bearer <token>` header required for /v1/mcp"
+            })),
+        )
+            .into_response();
     }
     next.run(request).await
 }
@@ -200,6 +262,7 @@ async fn healthz_handler() -> Json<Value> {
 }
 
 pub fn build_http_router(opts: &HttpGatewayOptions) -> Result<Router, String> {
+    opts.validate_auth_policy()?;
     let ctx = ToolContext::new(opts.db.clone(), "streamable-http")?;
 
     let mut allowed_hosts = vec![
@@ -235,6 +298,7 @@ pub fn build_http_router(opts: &HttpGatewayOptions) -> Result<Router, String> {
 
     let auth_state = AuthGateState {
         expected_bearer: opts.bearer_token.clone().map(Arc::new),
+        allow_unauthenticated: opts.allow_unauthenticated,
     };
 
     let protected_mcp = Router::new()
@@ -251,6 +315,7 @@ pub fn build_http_router(opts: &HttpGatewayOptions) -> Result<Router, String> {
 }
 
 pub async fn run_http_server(opts: HttpGatewayOptions) -> Result<(), String> {
+    opts.validate_auth_policy()?;
     let app = build_http_router(&opts)?;
     let addr: SocketAddr = format!("{}:{}", opts.host, opts.port)
         .parse()

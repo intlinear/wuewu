@@ -186,3 +186,25 @@ async fn bearer_gate_oneshot_matrix() {
         .expect("oneshot healthz");
     assert_eq!(res_health.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn allow_unauthenticated_requires_loopback_host() {
+    for non_loopback in ["0.0.0.0", "192.0.2.10", "example.com"] {
+        let opts = opts_from_env(non_loopback, 8080, None).with_allow_unauthenticated(true);
+        assert!(
+            build_http_router(&opts).is_err(),
+            "allow_unauthenticated must be refused on non-loopback host {non_loopback}"
+        );
+    }
+
+    for loopback in ["127.0.0.1", "::1", "localhost"] {
+        let opts = opts_from_env(loopback, 8080, None).with_allow_unauthenticated(true);
+        let app = build_http_router(&opts)
+            .unwrap_or_else(|e| panic!("allow_unauthenticated should succeed on {loopback}: {e}"));
+        let res = app
+            .oneshot(mcp_initialize_request(None))
+            .await
+            .expect("oneshot loopback unauthenticated");
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

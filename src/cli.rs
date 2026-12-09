@@ -38,6 +38,9 @@ enum Commands {
         /// Additional allowed Host header values for DNS-rebinding protection
         #[arg(long = "allowed-host")]
         allowed_hosts: Vec<String>,
+        /// Allow unauthenticated HTTP requests (only permitted on loopback hosts)
+        #[arg(long, default_value_t = false)]
+        allow_unauthenticated: bool,
     },
     /// Print the bundled SKILL.md (<=2,500 tokens) to stdout
     Skill,
@@ -53,8 +56,10 @@ pub async fn run_from_env() {
             host,
             port,
             allowed_hosts,
+            allow_unauthenticated,
         } => {
-            let opts = HttpGatewayOptions::from_env_and_args(host, port, db_cfg, allowed_hosts);
+            let opts = HttpGatewayOptions::from_env_and_args(host, port, db_cfg, allowed_hosts)
+                .with_allow_unauthenticated(allow_unauthenticated);
             run_http_server(opts).await
         }
         Commands::Skill => {
