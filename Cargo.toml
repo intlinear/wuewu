@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0 OR MIT"
 description = "Stateless dual-transport SEO & Answer-Engine Optimization (AEO) MCP server (wuewu-mcp)"
-repository = "https://github.com/intlinear/directory-aeo-mcp"
+repository = "https://github.com/intlinear/wuewu"
 
 [lib]
 name = "directory_aeo_mcp"
